@@ -1,0 +1,334 @@
+#include <Arduino.h>
+#include <Arduino_GFX_Library.h>
+
+// ======== PINOS DISPLAY GC9A01 ========
+#define LCD_SCK   4
+#define LCD_MOSI  7
+#define LCD_MISO  -1
+#define LCD_CS    10
+#define LCD_DC    2
+#define LCD_RST   9
+#define LCD_BL    -1 
+
+Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, LCD_MISO);
+Arduino_GFX *gfx = new Arduino_GC9A01(bus, LCD_RST, 0, true);
+
+// ======== PINOS BOTOES ========
+#define BTN_FEED   8
+#define BTN_PLAY   1
+#define BTN_SLEEP  3
+#define BTN_ANIMAL 6
+
+// ======== DEBOUNCE ========
+const uint16_t DEBOUNCE_DELAY = 50; // ms
+
+struct Button {
+  uint8_t pin;
+  bool lastState;
+  uint32_t lastDebounceTime;
+  bool pressed;
+};
+
+Button buttons[4] = {
+  {BTN_FEED, HIGH, 0, false},
+  {BTN_PLAY, HIGH, 0, false},
+  {BTN_SLEEP, HIGH, 0, false},
+  {BTN_ANIMAL, HIGH, 0, false}
+};
+
+// ======== ESTADOS DO PET E ANIMAL ========
+enum State { HAPPY, HUNGRY, PLAYFUL, SLEEPY, SLEEPING, DEAD };
+State petState = HAPPY;
+
+enum AnimalType { DOG, CAT, RABBIT };
+AnimalType currentAnimal = CAT;
+
+// Variaveis de saude e humor (0-100)
+int hunger = 0; 
+int fun = 100;  
+int sleepiness = 0; 
+int lastDrawnSleepiness = 0;
+
+uint32_t lastHungerUpdate = 0;
+uint32_t lastFunUpdate = 0;
+uint32_t lastSleepUpdate = 0;
+
+const uint32_t HUNGER_INTERVAL = 30000;  
+const uint32_t FUN_INTERVAL = 15000;     
+const uint32_t SLEEP_INTERVAL = 45000;   
+
+uint32_t lastBlink = 0;
+uint32_t blinkInterval = 3000;
+bool eyesClosed = false;
+
+uint32_t sleepAnimationStart = 0;
+const uint32_t SLEEP_DURATION = 5000;
+int initialSleepiness = 0;
+
+#define C_BLACK   0x0000
+#define C_WHITE   0xFFFF
+#define C_BG      0x0000
+#define C_BODY    0xFFDE
+#define C_TEXT    0xFFFF
+#define C_BLUSH   0xFE6B
+#define C_BAR_GREEN 0x07E0
+#define C_BAR_YELLOW 0xFFE0
+#define C_BAR_RED 0xF800
+
+// ======== FUNCAO DE BACKLIGHT ========
+void backlight_on() {
+  if (LCD_BL >= 0) {
+    pinMode(LCD_BL, OUTPUT);
+    digitalWrite(LCD_BL, HIGH);
+  }
+}
+
+// ======== DESENHA AS BARRAS DE ESTADO ========
+void drawStatusBars() {
+  int barLength = 60;
+  int barThickness = 8;
+  
+  gfx->drawRect(15, 120 - barLength/2 - 1, barThickness + 2, barLength + 2, C_WHITE);
+  int hungerColor = (hunger > 70) ? C_BAR_RED : (hunger > 40) ? C_BAR_YELLOW : C_BAR_GREEN;
+  gfx->fillRect(16, 120 - barLength/2 + barLength - (int)(hunger * barLength/100.0), barThickness, (int)(hunger * barLength/100.0), hungerColor);
+    
+  gfx->drawRect(240 - barThickness - 17, 120 - barLength/2 - 1, barThickness + 2, barLength + 2, C_WHITE);
+  int funColor = (fun < 30) ? C_BAR_RED : (fun < 60) ? C_BAR_YELLOW : C_BAR_GREEN;
+  int funFillHeight = (int)(fun * barLength / 100.0);
+  int funYStart = 120 - barLength/2 + (barLength - funFillHeight);
+  gfx->fillRect(240 - barThickness - 16, funYStart, barThickness, funFillHeight, funColor);
+
+  gfx->drawRect(120 - barLength/2 - 1, 230 - barThickness - 5, barLength + 2, barThickness + 2, C_WHITE);
+  int sleepinessColor = (sleepiness > 70) ? C_BAR_RED : (sleepiness > 40) ? C_BAR_YELLOW : C_BAR_GREEN;
+  gfx->fillRect(120 - barLength/2, 230 - barThickness - 4, (int)(sleepiness * barLength/100.0), barThickness, sleepinessColor);
+  
+  gfx->setTextColor(C_TEXT);
+  gfx->setTextSize(1);
+  
+  gfx->setCursor(29, 90); gfx->print("F");
+  gfx->setCursor(29, 100); gfx->print("O");
+  gfx->setCursor(29, 110); gfx->print("M");
+  gfx->setCursor(29, 120); gfx->print("E");
+  
+  int funTextX = 240 - barThickness - 25; 
+  gfx->setCursor(funTextX, 90); gfx->print("F");
+  gfx->setCursor(funTextX, 100); gfx->print("U");
+  gfx->setCursor(funTextX, 110); gfx->print("N");
+
+  gfx->setCursor(105, 234 - barThickness - 20);
+  gfx->print("SONO");
+}
+
+// ======== FUNCAO PRINCIPAL DE DESENHO ========
+void drawFace() {
+  gfx->fillScreen(C_BG);
+  const int cx = 120;
+  const int cy = 120;
+  
+  if (petState != DEAD) {
+    gfx->fillCircle(cx, cy, 60, C_BODY);
+
+    if (eyesClosed || petState == SLEEPY || petState == SLEEPING) {
+      gfx->fillRect(cx - 26, cy - 12, 18, 3, C_BLACK);
+      gfx->fillRect(cx + 8, cy - 12, 18, 3, C_BLACK);
+    } else {
+      gfx->fillCircle(cx - 18, cy - 12, 6, C_BLACK);
+      gfx->fillCircle(cx + 18, cy - 12, 6, C_BLACK);
+    }
+    
+    gfx->fillCircle(cx - 35, cy + 25, 5, C_BLUSH);
+    gfx->fillCircle(cx + 35, cy + 25, 5, C_BLUSH);
+    
+    if (petState == HAPPY) {
+      gfx->drawCircle(cx, cy + 18, 10, C_BLACK);
+      gfx->fillRect(cx - 11, cy + 8, 22, 10, C_BODY);
+    } else if (petState == HUNGRY) {
+      gfx->drawCircle(cx, cy + 15, 8, C_BLACK);
+      gfx->fillCircle(cx, cy + 15, 5, C_BODY);
+    } else if (petState == PLAYFUL) {
+      gfx->fillRect(cx - 10, cy + 18, 20, 3, C_BLACK);
+      gfx->fillRect(cx - 5, cy + 21, 10, 5, 0xFD4B); 
+    } else if (petState == SLEEPY) {
+      gfx->fillRect(cx - 8, cy + 14, 16, 2, C_BLACK);
+      gfx->setTextColor(C_TEXT);
+      gfx->setTextSize(2);
+      gfx->setCursor(cx + 40, cy - 50);
+      gfx->print("ZzZ");
+    } else if (petState == SLEEPING) {
+      gfx->fillRect(cx - 8, cy + 14, 16, 2, C_BLACK);
+      gfx->setTextColor(C_TEXT);
+      gfx->setTextSize(2);
+      gfx->setCursor(cx + 40, cy - 50);
+      gfx->print("ZzZ");
+    }
+
+    gfx->setTextColor(C_TEXT);
+    gfx->setTextSize(1);
+    int16_t x1, y1;
+    uint16_t w, h;
+    String statusText;
+
+    if (petState == HUNGRY) {
+      statusText = "Estou com fome!";
+    } else if (petState == PLAYFUL) {
+      statusText = "Quero brincar!";
+    } else if (petState == SLEEPY) {
+      statusText = "Estou com sono!";
+    } else {
+      statusText = ""; 
+    }
+    
+    gfx->getTextBounds(statusText, 0, 0, &x1, &y1, &w, &h);
+    int textX = (240 - w) / 2;
+    gfx->setCursor(textX, 45);
+    gfx->print(statusText);
+    
+    drawStatusBars();
+  } else {
+    gfx->setTextColor(C_WHITE);
+    gfx->setTextSize(3);
+    gfx->setCursor(60, 100);
+    gfx->print("RIP");
+    gfx->setTextSize(1);
+    gfx->setCursor(20, 140);
+    gfx->print("Mochi partiu desta para melhor.");
+  }
+}
+
+// ======== SETUP ========
+void setup() {
+  Serial.begin(115200);
+  gfx->begin();
+  backlight_on();
+  gfx->fillScreen(C_BG);
+
+  for (int i = 0; i < 4; i++) {
+    pinMode(buttons[i].pin, INPUT_PULLUP);
+    buttons[i].lastState = digitalRead(buttons[i].pin);
+  }
+
+  drawFace();
+  
+  lastHungerUpdate = millis();
+  lastFunUpdate = millis();
+  lastSleepUpdate = millis();
+
+  lastBlink = millis();
+  lastDrawnSleepiness = sleepiness;
+}
+
+// ======== LOOP ========
+void loop() {
+  uint32_t now = millis();
+
+  if (petState != SLEEPING && petState != DEAD) {
+    bool stateChanged = false;
+
+    if (now - lastHungerUpdate > HUNGER_INTERVAL) {
+      hunger = min(100, hunger + 1);
+      lastHungerUpdate = now;
+      stateChanged = true;
+    }
+    
+    if (now - lastFunUpdate > FUN_INTERVAL) {
+      fun = max(0, fun - 1);
+      lastFunUpdate = now;
+      stateChanged = true;
+    }
+
+    if (now - lastSleepUpdate > SLEEP_INTERVAL) {
+      sleepiness = min(100, sleepiness + 1);
+      lastSleepUpdate = now;
+      stateChanged = true;
+    }
+    
+    if (stateChanged) {
+      if (hunger >= 80) {
+        petState = HUNGRY;
+      } else if (fun <= 20) {
+        petState = PLAYFUL;
+      } else if (sleepiness >= 80) {
+        petState = SLEEPY;
+      } else {
+        petState = HAPPY;
+      }
+      
+      if (hunger >= 100 || fun <= 0 || sleepiness >= 100) {
+          petState = DEAD;
+      }
+      
+      drawFace();
+    }
+  }
+  
+  if (petState != SLEEPY && petState != SLEEPING && petState != DEAD && now - lastBlink > blinkInterval) {
+    eyesClosed = !eyesClosed;
+    drawFace();
+    lastBlink = now;
+    blinkInterval = 2200 + (now % 1200);
+  }
+
+  for (int i = 0; i < 4; i++) {
+    bool reading = digitalRead(buttons[i].pin);
+    if (reading != buttons[i].lastState) {
+      buttons[i].lastDebounceTime = now;
+    }
+
+    if ((now - buttons[i].lastDebounceTime) > DEBOUNCE_DELAY) {
+      if (reading == LOW && !buttons[i].pressed && petState != DEAD && petState != SLEEPING) {
+        buttons[i].pressed = true;
+        
+        switch(i) {
+          case 0: 
+            hunger = max(0, hunger - 20); 
+            break;  
+          case 1: 
+            fun = min(100, fun + 20); 
+            break; 
+          case 2:
+            petState = SLEEPING;
+            sleepAnimationStart = now;
+            initialSleepiness = sleepiness;
+            eyesClosed = true;
+            lastDrawnSleepiness = sleepiness;
+            drawFace();
+            break; 
+          case 3: 
+            currentAnimal = static_cast<AnimalType>((currentAnimal + 1) % 3);
+            break;
+        }
+        if (i != 2) drawFace();
+      } else if (reading == HIGH) {
+        buttons[i].pressed = false;
+      }
+    }
+    buttons[i].lastState = reading;
+  }
+  
+  if (petState == SLEEPING) {
+    uint32_t elapsedTime = now - sleepAnimationStart;
+    
+    int newSleepiness = max(0, initialSleepiness - (int)((elapsedTime / (float)SLEEP_DURATION) * initialSleepiness));
+    
+    if (abs(newSleepiness - lastDrawnSleepiness) >= 5 || newSleepiness == 0) {
+        sleepiness = newSleepiness;
+        drawFace();
+        lastDrawnSleepiness = sleepiness;
+    }
+    
+    if (elapsedTime >= SLEEP_DURATION) {
+      sleepiness = 0;
+      eyesClosed = false;
+      
+      if (hunger >= 80) {
+        petState = HUNGRY;
+      } else if (fun <= 20) {
+        petState = PLAYFUL;
+      } else {
+        petState = HAPPY;
+      }
+      
+      drawFace();
+    }
+  }
+}
